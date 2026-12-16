@@ -1,0 +1,172 @@
+name: Strelitzia ARM64 release
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: strelitzia-release
+  cancel-in-progress: false
+jobs:
+  kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check source and public signer
+        run: |
+          python3 scripts/check_strelitzia.py
+          openssl x509 -in .github/strelitzia-signing.pem -outform DER -out signer.der
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          der = Path('signer.der').read_bytes()
+          expected = json.loads(Path('.github/strelitzia-signing.json').read_text())
+          assert {'size': len(der), 'sha256': hashlib.sha256(der).hexdigest()} == expected
+          PY
+      - name: Build certificate-bound ARM64 android15-6.6 module
+        run: |
+          set -euo pipefail
+          size=$(python3 -c 'import json; print(json.load(open(".github/strelitzia-signing.json"))["size"])')
+          hash=$(sha256sum signer.der | cut -d' ' -f1)
+          docker run --rm -v "$PWD:/source" -w /source/kernel \
+            -e KSU_PACKAGE_NAME=com.anemona.strelitzia \
+            -e KSU_EXPECTED_SIZE="$size" -e KSU_EXPECTED_HASH="$hash" \
+            ghcr.io/ylarod/ddk-min:android15-6.6-20260828 \
+            sh -ec 'git config --global --add safe.directory /source; make CONFIG_KSU=m CONFIG_KPM=y CC=clang KSU_BUILD_REF=release; llvm-strip -d kernelsu.ko'
+          mkdir -p out
+          cp kernel/kernelsu.ko out/android15-6.6_kernelsu.ko
+          strings out/android15-6.6_kernelsu.ko | grep -F "$hash"
+          strings out/android15-6.6_kernelsu.ko | grep -F com.anemona.strelitzia
+          cp .github/strelitzia-signing.json out/
+          sha256sum out/*.ko > out/kernel.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strelitzia-kernel
+          path: out/
+          if-no-files-found: error
+  manager:
+    needs: kernel
+    environment: strelitzia-signing
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      KSU_PACKAGE_NAME: com.anemona.strelitzia
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: strelitzia-kernel
+          path: userspace/ksud/bin/aarch64
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android and Rust toolchains
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-37.0" "build-tools;37.0.0" "ndk;29.0.14206865" "cmake;3.22.1"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          rustup toolchain install 1.99.1 --profile minimal --target aarch64-linux-android
+          echo 'RUSTUP_TOOLCHAIN=1.99.1' >> "$GITHUB_ENV"
+          sudo apt-get update -qq
+          sudo apt-get install -y libclang-dev
+      - name: Build ARM64 BuiltZygisk payloads
+        run: |
+          set -euo pipefail
+          git config submodule.external/BuiltZygisk.url https://github.com/SukiSU-Nova/BuiltZygisk.git
+          git submodule update --init external/BuiltZygisk
+          git -C external/BuiltZygisk submodule update --init
+          sdkmanager "ndk;27.2.12479018"
+          ndk="$ANDROID_HOME/ndk/27.2.12479018"
+          cmake -S external/BuiltZygisk/loader/src -B "$RUNNER_TEMP/zygisk-loader" \
+            -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-25 \
+            -DCMAKE_BUILD_TYPE=Release -DZKSU_VERSION=Strelitzia-builtzygisk \
+            -DCMAKE_C_FLAGS_RELEASE='-Oz -ffunction-sections -fdata-sections' \
+            -DCMAKE_CXX_FLAGS_RELEASE='-Oz -ffunction-sections -fdata-sections' \
+            -DCMAKE_SHARED_LINKER_FLAGS='-Wl,--gc-sections'
+          cmake --build "$RUNNER_TEMP/zygisk-loader" --parallel 4
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android25-clang"
+          MIN_APATCH_VERSION=10762 MIN_KSU_VERSION=10940 MAX_KSU_VERSION=50000 MIN_MAGISK_VERSION=26402 \
+            ZKSU_VERSION=Strelitzia-builtzygisk cargo build --locked --release --target aarch64-linux-android \
+            --manifest-path external/BuiltZygisk/zygiskd/Cargo.toml
+          out=userspace/ksud/bin/aarch64
+          cp external/BuiltZygisk/zygiskd/target/aarch64-linux-android/release/zygiskd "$out/zygiskd"
+          cp "$RUNNER_TEMP/zygisk-loader/libzygisk.so" "$out/libzygisk.so"
+          cp "$RUNNER_TEMP/zygisk-loader/libzygisk_ptrace.so" "$out/zygisk-ptrace"
+          cp external/BuiltZygisk/module/src/sepolicy.rule "$out/zygisk-sepolicy.rule"
+          sed -e 's/${moduleId}/zygisksu/g' -e 's/${moduleName}/NyaZygisk/g' \
+            -e 's/${versionName}/Strelitzia/g' -e 's/${versionCode}/1/g' -e 's|${updateJson}||g' \
+            external/BuiltZygisk/module/src/module.prop > "$out/zygisk-module.prop"
+          for asset in zygiskd zygisk-ptrace libzygisk.so zygisk-module.prop zygisk-sepolicy.rule; do
+            test -s "$out/$asset"
+          done
+          "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-all "$out/zygiskd" "$out/zygisk-ptrace" "$out/libzygisk.so"
+      - name: Build matched ARM64 init and daemon
+        run: |
+          set -euo pipefail
+          source .github/scripts/setup-rust-build.sh aarch64-linux-android 26
+          cargo build --locked --release --target aarch64-linux-android --manifest-path userspace/ksuinit/Cargo.toml
+          cp target/aarch64-linux-android/release/ksuinit userspace/ksud/bin/aarch64/
+          cargo build --locked --release --target aarch64-linux-android --manifest-path userspace/ksud/Cargo.toml
+          mkdir -p manager/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/release/ksud manager/app/src/main/jniLibs/arm64-v8a/libksud.so
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Test, lint and assemble release
+        working-directory: manager
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease --no-daemon --console=plain
+      - name: Align and sign final APK
+        env:
+          SIGNING_KEYSTORE: ${{ secrets.SIGNING_KEYSTORE }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_KEYSTORE" && test -n "$SIGNING_PASSWORD"
+          umask 077
+          printf '%s' "$SIGNING_KEYSTORE" | base64 -d > "$RUNNER_TEMP/signing.p12"
+          keytool -exportcert -keystore "$RUNNER_TEMP/signing.p12" -storepass:env SIGNING_PASSWORD -alias strelitzia -file "$RUNNER_TEMP/actual.der"
+          test "$(sha256sum "$RUNNER_TEMP/actual.der" | cut -d' ' -f1)" = "$(python3 -c 'import json; print(json.load(open(".github/strelitzia-signing.json"))["sha256"])')"
+          mkdir -p dist
+          apk=(manager/app/build/outputs/apk/release/*.apk)
+          test "${#apk[@]}" -eq 1
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          "$tools/zipalign" -f -p 4 "${apk[0]}" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/signing.p12" --ks-key-alias strelitzia \
+            --ks-pass env:SIGNING_PASSWORD --key-pass env:SIGNING_PASSWORD \
+            --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled false --v4-signing-enabled false \
+            --out dist/Strelitzia-arm64.apk "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify --verbose --print-certs dist/Strelitzia-arm64.apk | tee dist/signature.txt
+          "$tools/zipalign" -c -p 4 dist/Strelitzia-arm64.apk
+          "$tools/aapt2" dump badging dist/Strelitzia-arm64.apk > dist/badging.txt
+          grep -F "package: name='com.anemona.strelitzia'" dist/badging.txt
+          grep -F "application-label:'Strelitzia'" dist/badging.txt
+          python3 scripts/check_strelitzia.py dist/Strelitzia-arm64.apk
+          sha256sum dist/*.apk > dist/SHA256SUMS
+          cp .github/strelitzia-signing.json dist/
+          rm -f "$RUNNER_TEMP/signing.p12"
+      - name: Remove signing material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/signing.p12"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Strelitzia-arm64
+          path: dist/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: strelitzia-check-reports
+          path: |
+            manager/app/build/test-results/
+            manager/app/build/reports/
+            manager/app/build/outputs/mapping/release/
+          if-no-files-found: warn
