@@ -99,7 +99,7 @@ jobs:
           cmake --build "$RUNNER_TEMP/zygisk-loader" --parallel 4
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android25-clang"
           MIN_APATCH_VERSION=10762 MIN_KSU_VERSION=10940 MAX_KSU_VERSION=50000 MIN_MAGISK_VERSION=26402 \
-            ZKSU_VERSION=Strelitzia-builtzygisk cargo build --locked --release --target aarch64-linux-android \
+            ZKSU_VERSION=Strelitzia-builtzygisk cargo build --release --target aarch64-linux-android \
             --manifest-path external/BuiltZygisk/zygiskd/Cargo.toml
           out=userspace/ksud/bin/aarch64
           cp external/BuiltZygisk/zygiskd/target/aarch64-linux-android/release/zygiskd "$out/zygiskd"
@@ -127,7 +127,7 @@ jobs:
         working-directory: manager
         run: |
           chmod +x gradlew
-          ./gradlew :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease --no-daemon --console=plain
+          ./gradlew -Pandroid.onlyEnableUnitTestForTheTestedBuildType=false :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease --no-daemon --console=plain
       - name: Align and sign final APK
         env:
           SIGNING_KEYSTORE: ${{ secrets.SIGNING_KEYSTORE }}
